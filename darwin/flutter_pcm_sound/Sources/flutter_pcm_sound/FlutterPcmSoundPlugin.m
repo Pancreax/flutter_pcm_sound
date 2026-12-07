@@ -44,6 +44,17 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
     instance.mDidSetup = false;
 
     [registrar addMethodCallDelegate:instance channel:methodChannel];
+    [registrar publish:instance];
+}
+
+- (void)detachFromEngineForRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar
+{
+    [self cleanup];
+}
+
+- (void)dealloc
+{
+    [self cleanup];
 }
 
 - (void)handleMethodCall:(FlutterMethodCall *)call result:(FlutterResult)result
