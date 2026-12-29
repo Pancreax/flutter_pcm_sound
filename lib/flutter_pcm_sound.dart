@@ -1,9 +1,11 @@
 import 'package:flutter_pcm_sound/flutter_pcm_sound_platform_interface.dart';
 import 'package:flutter_pcm_sound/pcm_array_int16.dart';
+import 'package:flutter_pcm_sound/pcm_playback_position.dart';
 
 export 'package:flutter_pcm_sound/major_scale.dart';
 export 'package:flutter_pcm_sound/flutter_pcm_sound_platform_interface.dart';
 export 'package:flutter_pcm_sound/pcm_array_int16.dart';
+export 'package:flutter_pcm_sound/pcm_playback_position.dart';
 
 class FlutterPcmSound {
   static Future<void> setLogLevel(LogLevel level) {
@@ -39,6 +41,11 @@ class FlutterPcmSound {
 
   static void setFeedCallback(Function(int)? callback) {
     FlutterPcmSoundPlatform.instance.setFeedCallback(callback);
+  }
+
+  /// See [FlutterPcmSoundPlatform.setPositionCallback]. Web only.
+  static void setPositionCallback(void Function(PcmPlaybackPosition)? callback) {
+    FlutterPcmSoundPlatform.instance.setPositionCallback(callback);
   }
 
   static void start() {

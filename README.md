@@ -39,6 +39,10 @@ To stop audio, just stop calling `feed`.
 
 To clear the buffer, call `clearBuffer`.
 
+## Playback Position (Web)
+
+`setPositionCallback` tells which fed frame is heard, and when, as each fed buffer starts playing and when the sound stops. Use it to keep a cursor or a video in step with the sound. Only the web reports it.
+
 
 ## Usage
 
