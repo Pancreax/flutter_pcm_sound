@@ -1,4 +1,5 @@
 import 'package:flutter_pcm_sound/pcm_array_int16.dart';
+import 'package:flutter_pcm_sound/pcm_playback_position.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:flutter_pcm_sound/flutter_pcm_sound_method_channel.dart';
 
@@ -64,6 +65,12 @@ abstract class FlutterPcmSoundPlatform extends PlatformInterface {
   void setFeedCallback(Function(int)? callback) {
     throw UnimplementedError('setFeedCallback() has not been implemented.');
   }
+
+  /// Reports what is being heard and when: once as each fed buffer starts playing, and once when the
+  /// sound stops. Between two reports the position advances at the sample rate.
+  ///
+  /// Only the web reports it; elsewhere [callback] is never called.
+  void setPositionCallback(void Function(PcmPlaybackPosition)? callback) {}
 
   Future<void> setVolume(double volume) {
     throw UnimplementedError('setVolume() has not been implemented.');

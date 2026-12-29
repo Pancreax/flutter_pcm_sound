@@ -7,6 +7,7 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'package:flutter_pcm_sound/flutter_pcm_sound_platform_interface.dart';
 import 'package:flutter_pcm_sound/pcm_array_int16.dart';
+import 'package:flutter_pcm_sound/pcm_playback_position.dart';
 import 'package:flutter_web_plugins/flutter_web_plugins.dart';
 import 'package:web/web.dart';
 
@@ -34,6 +35,11 @@ extension type AudioContext._(JSObject _) implements JSObject {
   external JSString get state;
   external JSFunction get resume;
   external JSFunction get close;
+  external double get currentTime;
+  external double? get baseLatency;
+  external double? get outputLatency;
+  external AudioTimestamp getOutputTimestamp();
+  external set onstatechange(JSFunction? callback);
 }
 
 extension type AudioWorklet._(JSObject _) implements JSObject {
@@ -65,6 +71,10 @@ class FlutterPcmSoundWeb extends FlutterPcmSoundPlatform {
   AudioContext? _audioContext;
   AudioWorkletNode? _workletNode;
   Function(int)? _onFeedCallback;
+  void Function(PcmPlaybackPosition)? _onPositionCallback;
+
+  /// The last position the worklet reported, on the context's own clock.
+  ({int frame, double contextTime, bool isPlaying})? _lastPosition;
   LogLevel _logLevel = LogLevel.standard;
   bool _isInitialized = false;
   Completer<void>? _setupCompleter;
@@ -72,6 +82,9 @@ class FlutterPcmSoundWeb extends FlutterPcmSoundPlatform {
   int? _pendingSampleRate;
   int? _pendingChannelCount;
   double _volume = 1.0;
+
+  /// Samples posted to the current worklet, the count its requests for more are checked against.
+  int _postedSamples = 0;
 
   @override
   Future<void> setLogLevel(LogLevel level) async {
@@ -319,6 +332,7 @@ class FlutterPcmSoundWeb extends FlutterPcmSoundPlatform {
 
         // Post message to worklet node
         _workletNode!.port.postMessage(message);
+        _postedSamples += bufferLength ~/ 2;
       } catch (e, stack) {
         _log('Error in feed: $e\n$stack', LogLevel.error);
         rethrow;
@@ -343,6 +357,11 @@ class FlutterPcmSoundWeb extends FlutterPcmSoundPlatform {
   }
 
   @override
+  void setPositionCallback(void Function(PcmPlaybackPosition)? callback) {
+    _onPositionCallback = callback;
+  }
+
+  @override
   Future<void> clearBuffer({bool force = false}) async {
     if (_workletNode == null) return;
 
@@ -358,11 +377,16 @@ class FlutterPcmSoundWeb extends FlutterPcmSoundPlatform {
   @override
   Future<void> release() async {
     if (_workletNode != null) {
+      // A message already on its way must not be read against the next context.
+      _workletNode!.port.onmessage = null;
       _workletNode!.disconnect();
       _workletNode = null;
+      _lastPosition = null;
+      _postedSamples = 0;
     }
 
     if (_audioContext != null) {
+      _audioContext!.onstatechange = null;
       try {
         final closeFunc = _audioContext!.close;
         final jsThis = _audioContext as JSObject;
@@ -374,6 +398,7 @@ class FlutterPcmSoundWeb extends FlutterPcmSoundPlatform {
     }
 
     _onFeedCallback = null;
+    _onPositionCallback = null;
     _log('PCM Sound released');
   }
 
@@ -391,6 +416,7 @@ class FlutterPcmSoundWeb extends FlutterPcmSoundPlatform {
   }
 
   void _setupMessageHandling() {
+    _audioContext!.onstatechange = ((JSAny _) => _onContextStateChange()).toJS;
     _workletNode!.port.onmessage = ((JSAny messageEvent) {
       try {
         final event = messageEvent as MessageEvent;
@@ -406,15 +432,72 @@ class FlutterPcmSoundWeb extends FlutterPcmSoundPlatform {
 
         //print('Received message: $data');
 
-        if (data['type'] == 'needMore' && _onFeedCallback != null) {
+        // The worklet asks again on every block until it is fed. Requests made before the last feed
+        // reached it are already answered: serving them too, after a freeze of this thread let them
+        // pile up, would queue seconds of audio.
+        if (data['type'] == 'needMore' &&
+            _onFeedCallback != null &&
+            (data['fedSamples'] as num) >= _postedSamples) {
           // Safely cast the remaining value
           final remaining = (data['remaining'] as num).toInt();
           _onFeedCallback!(remaining);
+        } else if (data['type'] == 'position') {
+          _reportPosition(
+            frame: (data['frame'] as num).toInt(),
+            contextTime: (data['contextTime'] as num).toDouble(),
+            isPlaying: data['isPlaying'] as bool,
+          );
         }
       } catch (e, stack) {
         _log('Error processing message: $e\n$stack', LogLevel.error);
       }
     }).toJS;
+  }
+
+  /// A report the worklet sent just before the output was suspended can arrive after it: nothing
+  /// plays while the context is not running, whatever [isPlaying] says.
+  void _reportPosition({required int frame, required double contextTime, required bool isPlaying}) {
+    _lastPosition = (frame: frame, contextTime: contextTime, isPlaying: isPlaying);
+    _onPositionCallback?.call(
+      PcmPlaybackPosition(frame: frame, soundsAt: _soundsAt(contextTime), isPlaying: isPlaying && isReady),
+    );
+  }
+
+  /// The browser can suspend the output on its own, as iOS does during a call. The worklet stops with
+  /// it and reports nothing, so the silence, and the sound coming back, are reported from here.
+  void _onContextStateChange() {
+    final last = _lastPosition;
+    if (last == null || !last.isPlaying) {
+      return;
+    }
+    final contextTime = max(last.contextTime, _audioContext!.currentTime);
+    _onPositionCallback?.call(
+      PcmPlaybackPosition(
+        frame: last.frame + ((contextTime - last.contextTime) * _pendingSampleRate!).round(),
+        soundsAt: isReady ? _soundsAt(contextTime) : DateTime.now(),
+        isPlaying: isReady,
+      ),
+    );
+  }
+
+  /// The wall-clock moment the audio rendered at [contextTime] leaves the output.
+  ///
+  /// Anchored on [DateTime.now] at every call rather than on `performance.timeOrigin`: each document
+  /// has its own origin, and they drift apart when the machine sleeps between two page loads.
+  DateTime _soundsAt(double contextTime) {
+    final context = _audioContext!;
+    final latency = context.outputLatency ?? context.baseLatency ?? 0;
+    var millisecondsAhead = (contextTime - context.currentTime + latency) * 1000;
+    final timestamp = context.getOutputTimestamp();
+    // Zeroed by the browsers until the output has started. Only Chrome counts the latency in it: in
+    // Firefox and Safari the moment above, which adds the latency they report apart, comes later.
+    if (timestamp.performanceTime > 0) {
+      millisecondsAhead = max(
+        millisecondsAhead,
+        timestamp.performanceTime - window.performance.now() + (contextTime - timestamp.contextTime) * 1000,
+      );
+    }
+    return DateTime.now().add(Duration(microseconds: (millisecondsAhead * 1000).round()));
   }
 
   JSObject _createBlob(String content) {
@@ -439,6 +522,9 @@ class PCMPlayer extends AudioWorkletProcessor {
     this.samplesUntilClearingDone = 128; // Reduced for faster clearing (about 3ms)
     this.logLevel = 2; // Default to standard logging (LogLevel.standard.index)
     this.volume = 1.0; // Default volume
+    this.fedSamples = 0; // Every sample received, dropped ones included
+    this.bufferStarts = []; // First sample of each queued buffer yet to start playing
+    this.isPlaying = false;
 
     // Log level constants matching Dart LogLevel enum
     this.LOG_NONE = 0;
@@ -450,6 +536,23 @@ class PCMPlayer extends AudioWorkletProcessor {
     this.log = (message, level = this.LOG_STANDARD) => {
       if (level <= this.logLevel) {
         console.log(message);
+      }
+    };
+
+    this.reportPosition = (sample, contextTime, isPlaying) => {
+      this.isPlaying = isPlaying;
+      this.port.postMessage({
+        type: 'position',
+        frame: sample / this.channelCount,
+        contextTime,
+        isPlaying
+      });
+    };
+
+    // Reports, once, that the output went silent
+    this.reportSilence = () => {
+      if (this.isPlaying) {
+        this.reportPosition(this.fedSamples - this.buffer.length, currentTime, false);
       }
     };
 
@@ -482,8 +585,12 @@ class PCMPlayer extends AudioWorkletProcessor {
         this.clearingSampleCount = 0;
         this.forceStop = data.force === true; // Set force flag if requested
 
+        // Reported before the queue goes, while it still tells which sample the sound stopped at
+        this.reportSilence();
+
         // Immediately clear buffer
         this.buffer = new Float32Array(0);
+        this.bufferStarts = [];
 
         // Notify that buffer was cleared
         this.port.postMessage({
@@ -491,6 +598,9 @@ class PCMPlayer extends AudioWorkletProcessor {
           force: this.forceStop
         });
       } else if (type === 'feed') {
+        const start = this.fedSamples;
+        this.fedSamples += data.buffer.byteLength / 2;
+
         // Drop incoming audio during clearing state or force stop
         if (this.isClearing || this.forceStop) {
           this.log('PCMPlayer: Dropping feed during clear operation');
@@ -514,6 +624,7 @@ class PCMPlayer extends AudioWorkletProcessor {
         newBuffer.set(this.buffer);
         newBuffer.set(float32Data, this.buffer.length);
         this.buffer = newBuffer;
+        this.bufferStarts.push(start);
       }
     };
   }
@@ -527,6 +638,7 @@ class PCMPlayer extends AudioWorkletProcessor {
 
     // For immediate force stop, just output silence immediately
     if (this.forceStop) {
+      this.reportSilence();
       for (let channel = 0; channel < channelCount; channel++) {
         output[channel].fill(0);
       }
@@ -543,6 +655,7 @@ class PCMPlayer extends AudioWorkletProcessor {
       }
 
       // Output silence during clearing
+      this.reportSilence();
       for (let channel = 0; channel < channelCount; channel++) {
         output[channel].fill(0);
       }
@@ -553,16 +666,25 @@ class PCMPlayer extends AudioWorkletProcessor {
     if (this.buffer.length < this.feedThreshold) {
       this.port.postMessage({
         type: 'needMore',
-        remaining: this.buffer.length
+        remaining: this.buffer.length,
+        fedSamples: this.fedSamples
       });
     }
 
     // Output silence if buffer is empty
     if (this.buffer.length === 0) {
+      this.reportSilence();
       for (let channel = 0; channel < channelCount; channel++) {
         output[channel].fill(0);
       }
       return true;
+    }
+
+    // Report every buffer that starts within this block, at the exact sample it starts on
+    const position = this.fedSamples - this.buffer.length;
+    while (this.bufferStarts.length > 0 && this.bufferStarts[0] < position + samplesPerChannel * channelCount) {
+      const start = this.bufferStarts.shift();
+      this.reportPosition(start, currentTime + (start - position) / channelCount / sampleRate, true);
     }
 
     // Process audio data
