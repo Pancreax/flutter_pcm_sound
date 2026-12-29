@@ -73,6 +73,9 @@ class FlutterPcmSoundWeb extends FlutterPcmSoundPlatform {
   int? _pendingChannelCount;
   double _volume = 1.0;
 
+  /// Samples posted to the current worklet, the count its requests for more are checked against.
+  int _postedSamples = 0;
+
   @override
   Future<void> setLogLevel(LogLevel level) async {
     _logLevel = level;
@@ -319,6 +322,7 @@ class FlutterPcmSoundWeb extends FlutterPcmSoundPlatform {
 
         // Post message to worklet node
         _workletNode!.port.postMessage(message);
+        _postedSamples += bufferLength ~/ 2;
       } catch (e, stack) {
         _log('Error in feed: $e\n$stack', LogLevel.error);
         rethrow;
@@ -358,8 +362,11 @@ class FlutterPcmSoundWeb extends FlutterPcmSoundPlatform {
   @override
   Future<void> release() async {
     if (_workletNode != null) {
+      // A message already on its way must not be read against the next context.
+      _workletNode!.port.onmessage = null;
       _workletNode!.disconnect();
       _workletNode = null;
+      _postedSamples = 0;
     }
 
     if (_audioContext != null) {
@@ -406,7 +413,12 @@ class FlutterPcmSoundWeb extends FlutterPcmSoundPlatform {
 
         //print('Received message: $data');
 
-        if (data['type'] == 'needMore' && _onFeedCallback != null) {
+        // The worklet asks again on every block until it is fed. Requests made before the last feed
+        // reached it are already answered: serving them too, after a freeze of this thread let them
+        // pile up, would queue seconds of audio.
+        if (data['type'] == 'needMore' &&
+            _onFeedCallback != null &&
+            (data['fedSamples'] as num) >= _postedSamples) {
           // Safely cast the remaining value
           final remaining = (data['remaining'] as num).toInt();
           _onFeedCallback!(remaining);
@@ -439,6 +451,7 @@ class PCMPlayer extends AudioWorkletProcessor {
     this.samplesUntilClearingDone = 128; // Reduced for faster clearing (about 3ms)
     this.logLevel = 2; // Default to standard logging (LogLevel.standard.index)
     this.volume = 1.0; // Default volume
+    this.fedSamples = 0; // Every sample received, dropped ones included
 
     // Log level constants matching Dart LogLevel enum
     this.LOG_NONE = 0;
@@ -491,6 +504,8 @@ class PCMPlayer extends AudioWorkletProcessor {
           force: this.forceStop
         });
       } else if (type === 'feed') {
+        this.fedSamples += data.buffer.byteLength / 2;
+
         // Drop incoming audio during clearing state or force stop
         if (this.isClearing || this.forceStop) {
           this.log('PCMPlayer: Dropping feed during clear operation');
@@ -553,7 +568,8 @@ class PCMPlayer extends AudioWorkletProcessor {
     if (this.buffer.length < this.feedThreshold) {
       this.port.postMessage({
         type: 'needMore',
-        remaining: this.buffer.length
+        remaining: this.buffer.length,
+        fedSamples: this.fedSamples
       });
     }
 
